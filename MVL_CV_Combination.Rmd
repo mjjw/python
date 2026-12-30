@@ -1,0 +1,258 @@
+---
+title: "Combining MVL and Physical Measurements Without Double Counting"
+subtitle: "Working examples: Method A (MVL-weighted) and Method B (CV-based)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(digits = 5)
+```
+
+# Purpose and ground rules
+
+Every physical observation is used **once**: either to establish trust in the model (the validation set V, which feeds MVL or the CV) or as direct evidence in the likelihood (the independent set I). This notebook runs both methods on one shared, **synthetic and illustrative** data set, compares them with a physical-only analysis and a deliberately double-counted analysis, and explains how MVL coverage is computed.
+
+Two cautions up front.
+
+* The MVL calculation follows the structure in IRBDM section 7.4 and the AFIT coverage description (convex-hull volume times nearest-neighbour density). It is **not the AFIT tool**. Items the sources did not state are assumptions, flagged in the code with `ASSUMPTION`. Compare against the CRAN `MVLs` package before using these numbers for a decision.
+* The data are simulated with a known truth, so we can judge which method behaves better. Replace the data block with real data to reuse the notebook.
+
+# Data (paste-in block)
+
+Response is miss distance (smaller is better). Requirement: mean at the target condition must be at most 4.8, with 80 percent confidence. Two factors scaled to [0, 1]. The target condition is x* = (0.8, 0.8).
+
+```{r data}
+REQ <- 4.8; CONF <- 0.80; RES <- 0.1           # requirement, confidence, instrument resolution
+xs  <- c(0.8, 0.8)                                # target condition
+V   <- matrix(c(0.15, 0.2, 0.25, 0.8, 0.5, 0.45, 0.7, 0.12, 0.8, 0.9, 0.92, 0.55), nrow=6, byrow=TRUE)                  # validation point locations (6 points)
+phys <- matrix(c(2.53, 2.33, 2.58, 4.29, 3.32, 3.13, 2.15, 3.13, 3.6, 3.41, 1.68, 3.15, 5.51, 5.05, 4.61, 4.16, 6.52, 4.23), nrow=6, byrow=TRUE)              # physical replicates at V (6 x 3)
+mod  <- matrix(c(2.18, 2.07, 2.58, 3.56, 3.02, 2.76, 2.66, 2.25, 2.46, 2.12, 1.82, 2.0, 3.87, 4.1, 3.9, 3.09, 3.23, 3.28), nrow=6, byrow=TRUE)               # model replicates at V (6 x 3)
+I    <- c(3.76, 4.5, 4.08, 4.3, 4.12)   # independent physical runs at x*
+mstar <- c(3.31, 3.47, 3.57, 3.42, 3.52, 3.92, 2.9, 3.66, 3.28, 4.15, 3.72, 3.2, 3.72, 2.98, 3.39, 3.74, 3.43, 4.07, 3.35, 3.97, 3.6, 3.69, 2.88, 3.76, 3.55, 3.57, 3.61, 3.44, 3.59, 3.46)  # model runs at x* (30)
+LHC  <- matrix(c(0.705, 0.079, 0.2, 0.944, 0.769, 0.464, 0.126, 0.146, 0.625, 0.587, 0.482, 0.646, 0.401, 0.538, 0.021, 0.61, 0.819, 0.776, 0.757, 0.844, 0.345, 0.039, 0.301, 0.969, 0.06, 0.227, 0.93, 0.092, 0.56, 0.915, 0.528, 0.186, 0.268, 0.725, 0.648, 0.514, 0.215, 0.318, 0.96, 0.396, 0.913, 0.343, 0.086, 0.806, 0.851, 0.688, 0.395, 0.437, 0.46, 0.262), nrow=25, byrow=TRUE)               # 25-point Latin hypercube reference grid
+mu_true <- function(x1,x2) 2.0 + 1.5*x1 + 1.0*x2 + 0.9*x1*x2   # known only because data are simulated
+truth <- mu_true(xs[1], xs[2])
+c(n_V = nrow(V), n_I = length(I), n_model_runs = length(mstar), truth = truth)
+```
+
+# MVL calculation
+
+## Per-point fidelity
+
+For each validation point i, with means and resolution-adjusted SDs `s* = sqrt(s^2 + RES^2/12)`:
+
+* `fa = exp(-0.5 * ((mean_m - mean_p) / s_p*)^2)` (accuracy)
+* `fv = exp(-(s_m* - s_p*)^2 / (s_m* * s_p*))` (variability agreement)
+* `f = fa * fv`
+
+```{r fidelity}
+w <- function(L) exp(-(9 - L)/2)                 # referent weight by level (IRBDM 7.3)
+fidelity <- function(phys, mod, RES) {
+  sp <- sqrt(apply(phys,1,var) + RES^2/12); sm <- sqrt(apply(mod,1,var) + RES^2/12)
+  fa <- exp(-0.5*((rowMeans(mod)-rowMeans(phys))/sp)^2)
+  fv <- exp(-(sm-sp)^2/(sm*sp))
+  data.frame(point=seq_len(nrow(phys)), mean_phys=rowMeans(phys), mean_mod=rowMeans(mod),
+             s_phys=sp, s_mod=sm, fa=fa, fv=fv, f=fa*fv)
+}
+fid <- fidelity(phys, mod, RES); fid
+```
+
+## Coverage: volume and density
+
+Coverage is computed from the **locations of the validation points only**. The pooled values, and the number of replicates at a location, do not enter.
+
+* Volume: `CV = (hull volume / scope volume)^(1/d)`. Scope is the unit square, so the scope area is 1.
+* Density: for each reference Latin hypercube point, find the distance to the nearest validation point. Score 1 if the distance is below `L = sqrt(d)/6`, 0 if above `M = sqrt(d)/2`.
+* `ASSUMPTION`: linear ramp between L and M; `CD` is the mean of the point scores; factors are scaled to a unit range; every validation point has both model and physical data.
+* `C = CV * CD`.
+
+```{r coverage}
+shoelace <- function(P) { x <- P[,1]; y <- P[,2]; xn <- c(x[-1],x[1]); yn <- c(y[-1],y[1]); abs(sum(x*yn - xn*y))/2 }
+mvl_coverage <- function(V, LHC) {
+  d <- ncol(V); hull <- V[chull(V), , drop=FALSE]; area <- shoelace(hull)
+  CVol <- area^(1/d)
+  dist <- apply(LHC, 1, function(p) min(sqrt(rowSums((t(t(V) - p))^2))))
+  Lc <- sqrt(d)/6; Mc <- sqrt(d)/2
+  sc <- pmin(pmax((Mc - dist)/(Mc - Lc), 0), 1)
+  list(hull=hull, area=area, CVol=CVol, CD=mean(sc), C=CVol*mean(sc), dist=dist, score=sc)
+}
+cov <- mvl_coverage(V, LHC)
+c(hull_area=cov$area, CV=cov$CVol, CD=cov$CD, C=cov$C)
+```
+
+```{r covplot, fig.height=4.2, fig.width=5}
+plot(LHC, pch=3, col="grey55", xlim=c(0,1), ylim=c(0,1), xlab="Factor 1 (speed)", ylab="Factor 2 (altitude)", main="Validation hull, points, LHC reference")
+polygon(rbind(cov$hull), border="navy", col=adjustcolor("navy",0.12))
+points(V, pch=19, col="navy", cex=1.3); points(xs[1], xs[2], pch=8, col="firebrick", cex=1.6)
+legend("bottomright", c("validation point","LHC reference","target x*"), pch=c(19,3,8), col=c("navy","grey55","firebrick"), bty="n", cex=.8)
+```
+
+## MVL
+
+`MVL = max(9 + 2 ln(C * mean(w_max * f)), 0)`, and the equivalent weight is `w(MVL) = exp(-(9 - MVL)/2)`, which equals `C * mean(w_max * f)`.
+
+```{r mvl}
+mvl <- function(fid, C, level=8) {
+  wmax <- w(level); X <- C*mean(wmax*fid$f)
+  list(X=X, MVL=max(9 + 2*log(X), 0), w_mvl=X, wmax=wmax)
+}
+m <- mvl(fid, cov$C, level=8); unlist(m)
+```
+
+Halving C lowers MVL by `2 ln 2 = 1.39` levels, so coverage is the lever the sponsor will care about.
+
+# Posterior engine (normal-inverse-gamma)
+
+This is the same continuous update used in the Bayes_Tracker workbook. Prior information enters as an equivalent sample size `n0`, a mean `mu0`, an SD `s0`, and a weight `a0`.
+
+```{r nig}
+nig <- function(y, n0=0, mu0=0, s0=0, a0=0) {
+  n0 <- unname(n0); mu0 <- unname(mu0); s0 <- unname(s0); a0 <- unname(a0)
+  n <- length(y); yb <- mean(y); s <- sd(y)
+  k0 <- a0*n0; kn <- k0 + n; mun <- (k0*mu0 + n*yb)/kn; h <- a0*max(n0-1,0)
+  nu <- (n-1) + h
+  SS <- (n-1)*s^2 + h*s0^2 + (k0*n/kn)*(yb-mu0)^2
+  sc <- sqrt(SS/(nu*kn))
+  c(mean=mun, scale=sc, df=nu, P_req=pt((REQ-mun)/sc, nu), bound=mun + qt(CONF, nu)*sc)
+}
+```
+
+`P_req` is the posterior probability that the true mean is below the requirement. `bound` is the one-sided upper credible bound at the confidence level.
+
+# The four analyses
+
+## Physical-only (independent set I)
+
+```{r phys}
+res_phys <- nig(I); res_phys
+```
+
+## Method A: MVL-weighted model prior
+
+The model enters as earlier data. Trust is carried **only** by the weight `a0 = w(MVL) / w(8)`, where 8 is the live-test level. The validation points are excluded from the likelihood. The equivalent sample size is capped at the number of validation points, so the model cannot carry more information than the points that certified it (`ASSUMPTION`: a policy cap, heuristic).
+
+```{r methodA}
+methodA <- function(I, mstar, m, nV, cap=TRUE) {
+  a0 <- min(1, m$w_mvl / w(8)); n0 <- if (cap) min(length(mstar), nV) else length(mstar)
+  r <- nig(I, n0=n0, mu0=mean(mstar), s0=sd(mstar), a0=a0)
+  c(r, a0=a0, n0=n0)
+}
+res_A <- methodA(I, mstar, m, nrow(V)); res_A
+```
+
+## Method B: CV-based model prior
+
+Discrepancy at each validation point: `d_i = physical mean - model mean`. The bias-corrected prediction at the target is `mu0 = model mean at x* + mean(d)`. Its uncertainty is `s_d * sqrt(1 + 1/n_V)`, and `CV_model` is that divided by `|mu0|`. The CV sets the equivalent sample size `n0 = (sigma0 / SD_of_mean)^2` with weight 1, because trust enters once, through the CV.
+
+```{r methodB}
+methodB <- function(I, mstar, phys, mod, biascorr=TRUE) {
+  d <- rowMeans(phys) - rowMeans(mod); nV <- length(d)
+  sdel <- sd(d)*sqrt(1 + 1/nV); sig0 <- sqrt(mean(apply(phys,1,var)))
+  mu0 <- mean(mstar) + if (biascorr) mean(d) else 0
+  n0 <- (sig0/sdel)^2
+  r <- nig(I, n0=n0, mu0=mu0, s0=sig0, a0=1)
+  c(r, dbar=mean(d), sd_d=sd(d), sd_pred=sdel, CV_model=sdel/abs(mu0), sigma0=sig0, n0=n0, mu0=mu0)
+}
+res_B <- methodB(I, mstar, phys, mod); res_B
+```
+
+## Naive double-counted analysis (what not to do)
+
+Start from Method B's prior, then also feed the validation physical data, moved to the target with the model difference `y + model(x*) - model(V_i)`, into the likelihood. Those 18 runs have already shaped `mu0` and the CV, so they are counted twice, and they are correlated through the shared model.
+
+```{r naive}
+naive <- function(I, mstar, phys, mod) {
+  b <- methodB(I, mstar, phys, mod)
+  adj <- as.vector(t(phys - rowMeans(mod))) + mean(mstar)
+  y <- c(I, adj)
+  nig(y, n0=b["n0"], mu0=b["mu0"], s0=b["sigma0"], a0=1)
+}
+res_N <- naive(I, mstar, phys, mod); res_N
+```
+
+# Comparison
+
+```{r compare}
+tab <- rbind(`Physical only` = res_phys, `Method A (MVL)` = res_A[1:5], `Method B (CV)` = res_B[1:5], `Naive double count` = res_N)
+tab <- cbind(tab, width = tab[,"bound"] - tab[,"mean"])
+round(tab, 3)
+```
+
+The naive row has the narrowest interval and a very high df because it treats 18 correlated, reused runs as fresh evidence. That is the overstatement the use-once rule prevents.
+
+# Sensitivity
+
+```{r sens}
+sens <- function(label, A, B) data.frame(case=label, A_mean=A["mean"], A_bound=A["bound"], B_mean=B["mean"], B_bound=B["bound"])
+out <- rbind(
+ sens("Base", res_A, res_B),
+ sens("Referent level 7", methodA(I, mstar, mvl(fid, cov$C, 7), nrow(V)), res_B),
+ sens("Referent level 9", methodA(I, mstar, mvl(fid, cov$C, 9), nrow(V)), res_B),
+ sens("A without cap", methodA(I, mstar, m, nrow(V), cap=FALSE), res_B),
+ sens("B without bias correction", res_A, methodB(I, mstar, phys, mod, biascorr=FALSE)),
+ sens("Double the model runs (60)", methodA(I, c(mstar, mstar + rnorm(30,0,1e-9)), m, nrow(V)), methodB(I, c(mstar, mstar), phys, mod)))
+rownames(out) <- NULL; out[,-1] <- round(out[,-1],3); out
+```
+
+What the table shows: A moves with the referent level and with the cap (two judgment parameters); B moves only if the bias correction is dropped; neither moves when model runs are doubled, which is the intended behaviour, because extra runs reduce model noise but not model-form error.
+
+# Repeated-sampling check
+
+Simulate the whole experiment 500 times with the same generating model (R random numbers, so values differ slightly from the Python reference). Report bias, RMSE, how often the 80 percent bound is above the truth (nominal 0.80), and mean bound half-width.
+
+```{r mc, cache=FALSE}
+set.seed(20261230)
+sim_once <- function() {
+  g <- function(x) mu_true(x[1],x[2]); bias <- function(x) 0.3 + 0.9*x[1]
+  ph <- t(sapply(1:nrow(V), function(i) g(V[i,]) + rnorm(3,0,0.7)))
+  mo <- t(sapply(1:nrow(V), function(i) g(V[i,]) - bias(V[i,]) + rnorm(3,0,0.30)))
+  Ii <- g(xs) + rnorm(5,0,0.7); ms <- g(xs) - bias(xs) + rnorm(30,0,0.30)
+  f <- fidelity(ph, mo, RES); mm <- mvl(f, cov$C, 8)
+  list(phys=nig(Ii), A=methodA(Ii, ms, mm, nrow(V))[1:5], B=methodB(Ii, ms, ph, mo)[1:5], N=naive(Ii, ms, ph, mo))
+}
+sims <- replicate(500, sim_once(), simplify=FALSE)
+summ <- sapply(c(phys="phys", A="A", B="B", N="N"), function(k) {
+  M <- t(sapply(sims, function(s) s[[k]])); e <- M[,"mean"]-truth
+  c(bias=mean(e), RMSE=sqrt(mean(e^2)), bound_covers_truth=mean(M[,"bound"]>=truth), half_width=mean(M[,"bound"]-M[,"mean"]))
+})
+round(t(summ), 3)
+```
+
+Read this table with the right question in mind. A good method has coverage near 0.80 with a shorter half-width than physical-only. The naive method gains width by double counting and pays for it in coverage far below nominal.
+
+# Coverage: calculated (model) versus physical tests
+
+Three different things get called coverage, and they must not be mixed.
+
+1. **MVL coverage C** is computed from validation-point locations only (matched model and physical data). It rewards breadth of validation, not number of runs.
+2. **Physical-test (DOE) coverage** is cells covered over cells required.
+3. **Model-run coverage** is where the model was run. MVL does not credit it, because running a model anywhere is free; trust comes from validating it.
+
+A combined coverage dimension for the tracker, counting each cell once:
+
+`Z = (N_phys + g * N_model_only) / N_required`, capped at 1, with `g = min(1, MVL / MVL_required)` and `N_model_only` the required cells inside the validated hull not already covered physically.
+
+```{r combined}
+cells <- function(P, k=5) { ix <- pmin(floor(P[,1]*k),k-1); iy <- pmin(floor(P[,2]*k),k-1); z <- matrix(0,k,k); for (j in seq_along(ix)) z[ix[j]+1,iy[j]+1] <- z[ix[j]+1,iy[j]+1]+1; z }
+inside <- function(h, p) { n <- nrow(h); mn <- Inf; hh <- h[chull(h)[length(chull(h)):1],,drop=FALSE]  # counter-clockwise order
+  for (k in 1:n) { a <- hh[k,]; b <- hh[(k %% n)+1,]; mn <- min(mn, (b[1]-a[1])*(p[2]-a[2]) - (b[2]-a[2])*(p[1]-a[1])) }; mn >= 0 }
+P <- cells(rbind(V, xs)) > 0
+val <- outer(1:5, 1:5, Vectorize(function(a,b) inside(cov$hull, c((a-.5)/5, (b-.5)/5))))
+vo <- val & !P; MVL_req <- 5; g <- min(1, m$MVL/MVL_req)
+Z <- min(1, (sum(P) + g*sum(vo))/25)
+c(N_phys=sum(P), N_validated_cells=sum(val), N_model_only=sum(vo), g=g, Z_physical_only=sum(P)/25, Z_combined=Z)
+```
+
+`MVL_req = 5` is an illustrative requirement. Physical cells are counted once; the validated-region credit is discounted by how far MVL falls short.
+
+# Session information
+
+```{r sess}
+sessionInfo()$R.version$version.string
+```
